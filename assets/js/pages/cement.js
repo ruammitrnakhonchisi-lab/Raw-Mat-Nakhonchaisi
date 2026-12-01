@@ -172,6 +172,7 @@ export async function renderCement(content) {
       plants.map((p) => plantSection(act.filter((c) => c.silo.plant === p), p)).join('') +
       '<div class="card" style="margin-top:16px"><div class="section-title"><h3>📈 ระดับปูนรวมแต่ละแพลนต์ ย้อนหลัง 45 วัน</h3></div>' + trendSvg(calcs) + '</div>' +
       '<div class="card" style="margin-top:16px"><div class="section-title"><h3>✍️ บันทึกประจำวัน</h3></div><div id="cmForm"></div></div>' +
+      '<details class="card" id="cmBackfillBox" style="margin-top:16px"' + (bf.open ? ' open' : '') + '><summary>🗓️ กรอกย้อนหลังหลายวัน</summary><div id="cmBackfill"></div></details>' +
       '<div class="section-title" style="margin-top:20px"><h3>📅 ตารางประจำเดือน</h3>' +
       '<div class="toolbar"><select id="cmMonth">' + (months.length ? months : [month]).map((m) => '<option value="' + m + '">' + m + '</option>').join('') + '</select>' +
       '<button class="btn btn-ghost" id="cmCsv">⬇️ CSV</button>' +
@@ -179,6 +180,8 @@ export async function renderCement(content) {
       '<div id="cmTable"></div>';
 
     renderForm(act, daily);
+    renderBackfill(act, daily, () => renderCement(content));
+    document.getElementById('cmBackfillBox').addEventListener('toggle', (e) => { bf.open = e.target.open; });
     const draw = () => { document.getElementById('cmTable').innerHTML = monthTable(calcs, month); };
     draw();
     document.getElementById('cmMonth').addEventListener('change', (e) => { month = e.target.value; draw(); });
@@ -203,6 +206,7 @@ function renderForm(calcs, daily) {
   };
   el.innerHTML = '<div class="form-field" style="max-width:220px"><label>วันที่</label><input type="date" id="cm_date" max="' + todayISO() + '" value="' + todayISO() + '"></div>' +
     calcs.map(rowHtml).join('') +
+    '<div class="text-warn small" id="cm_early"></div>' +
     '<div class="muted small" style="margin:6px 0 10px">วันที่มีข้อมูลอยู่แล้วจะถูกโหลดมาให้แก้ไข • ถ้ากรอก "นับจริง" ระบบจะคำนวณส่วนต่าง และใช้ยอดนับเป็นยอดยกไปวันถัดไป</div>' +
     '<button class="btn btn-primary" id="cmSave">บันทึก</button>';
   const load = () => {
@@ -212,7 +216,11 @@ function renderForm(calcs, daily) {
       const set = (id, v) => { document.getElementById(id + c.silo.code).value = v === null || v === undefined || v === 0 ? '' : v; };
       set('cm_rec_', r.received_kg); set('cm_use_', r.used_kg); set('cm_cnt_', r.counted_kg);
       document.getElementById('cm_note_' + c.silo.code).value = r.note || '';
+      // ก่อนวันที่ยอดตั้งต้น ระบบไม่นำมาคิดยอด จึงปิดช่องไว้
+      ['cm_rec_', 'cm_use_', 'cm_cnt_', 'cm_note_'].forEach((id) => { document.getElementById(id + c.silo.code).disabled = d < c.silo.opening_date; });
     });
+    const early = calcs.filter((c) => d < c.silo.opening_date);
+    document.getElementById('cm_early').textContent = early.length ? earlyText(early) : '';
   };
   load();
   document.getElementById('cm_date').addEventListener('change', load);
@@ -224,6 +232,7 @@ function renderForm(calcs, daily) {
     try {
       let n = 0;
       for (const c of calcs) {
+        if (d < c.silo.opening_date) continue;
         const k = c.silo.code;
         const g = (id) => document.getElementById(id + k).value;
         const rec = Number(g('cm_rec_')) || 0, use = Number(g('cm_use_')) || 0;
@@ -242,6 +251,165 @@ function renderForm(calcs, daily) {
       btn.disabled = false;
     }
   });
+}
+
+/* ---------- กรอกย้อนหลังหลายวัน (ตารางแบบ Excel) ---------- */
+const bf = { open: false, plant: '', from: '', to: '' };
+const BF_MAX_DAYS = 62;
+const BF_KEYS = [['rec', 'received_kg', 'รับ'], ['use', 'used_kg', 'ใช้'], ['cnt', 'counted_kg', 'นับจริง']];
+
+function earlyText(list) {
+  return list.map((c) => (c.silo.name || c.silo.code) + ' เริ่มคิดยอดตั้งแต่ ' + c.silo.opening_date).join(', ') +
+    ' — ถ้าจะลงข้อมูลก่อนหน้านั้น ให้แอดมินเลื่อน "วันที่ยอดตั้งต้น" ใน ⚙️ ตั้งค่าไซโล (พร้อมยอดคงเหลือ ณ ต้นวันนั้น)';
+}
+
+function addDays(iso, n) {
+  const d = new Date(iso + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+function renderBackfill(calcs, daily, done) {
+  const el = document.getElementById('cmBackfill');
+  const today = todayISO();
+  const plants = Array.from(new Set(calcs.map((c) => c.silo.plant)));
+  if (!plants.includes(bf.plant)) bf.plant = plants[0];
+  if (!bf.to) bf.to = today;
+  if (!bf.from) bf.from = addDays(bf.to, -13);
+  const byKey = {};
+  daily.forEach((r) => { byKey[r.txn_date + '|' + r.silo_code] = r; });
+  const edits = {};  // 'date|silo' -> { rec, use, cnt } (string) เฉพาะที่ต่างจากในระบบ
+  const orig = (key, field) => {
+    const v = (byKey[key] || {})[field];
+    return v === null || v === undefined || (Number(v) === 0 && field !== 'counted_kg') ? '' : String(v);
+  };
+  const dirty = (key, k) => !!edits[key] && edits[key][k] !== orig(key, BF_KEYS.find((x) => x[0] === k)[1]);
+
+  el.innerHTML = '<div class="toolbar"><select id="bfPlant">' + plants.map((p) => '<option value="' + esc(p) + '"' + (p === bf.plant ? ' selected' : '') + '>แพลนต์ ' + esc(p) + '</option>').join('') + '</select>' +
+    '<label class="small">ตั้งแต่ <input type="date" id="bfFrom" max="' + today + '" value="' + bf.from + '"></label>' +
+    '<label class="small">ถึง <input type="date" id="bfTo" max="' + today + '" value="' + bf.to + '"></label></div>' +
+    '<div class="muted small" style="margin:8px 0">กรอกได้หลายวันแล้วบันทึกครั้งเดียว • คัดลอกหลายช่องจาก Excel มาวางได้ • กด Enter เพื่อลงแถวถัดไป • หน่วย กก.</div>' +
+    '<div class="text-warn small" id="bfWarn"></div><div id="bfGrid"></div>' +
+    '<button class="btn btn-primary" id="bfSave" style="margin-top:10px">บันทึกทั้งหมด</button>';
+
+  const gridEl = document.getElementById('bfGrid');
+  const list = () => calcs.filter((c) => c.silo.plant === bf.plant);
+
+  // คงเหลือสด: รวมค่าที่ยังไม่บันทึกเข้ากับข้อมูลเดิมแล้วคำนวณใหม่
+  const refresh = () => {
+    list().forEach((c) => {
+      const merged = {};
+      daily.filter((r) => r.silo_code === c.silo.code).forEach((r) => { merged[r.txn_date] = r; });
+      Object.keys(edits).forEach((key) => {
+        const [date, code] = key.split('|');
+        const e = edits[key];
+        if (code === c.silo.code) merged[date] = { txn_date: date, silo_code: code, received_kg: e.rec, used_kg: e.use, counted_kg: e.cnt === '' ? null : e.cnt };
+      });
+      const days = computeSilo(c.silo, Object.values(merged)).days;
+      let i = 0, bal = Number(c.silo.opening_kg) || 0;
+      gridEl.querySelectorAll('[data-bal="' + c.silo.code + '"]').forEach((td) => {
+        const date = td.dataset.date;
+        while (i < days.length && days[i].date <= date) bal = days[i++].close;
+        const early = date < c.silo.opening_date;
+        td.textContent = early ? '-' : fmtNum(bal);
+        td.classList.toggle('text-danger', !early && (bal < 0 || bal > Number(c.silo.capacity_kg)));
+      });
+    });
+    const n = Object.keys(edits).length;
+    document.getElementById('bfSave').textContent = n ? 'บันทึกทั้งหมด (' + n + ' รายการ)' : 'บันทึกทั้งหมด';
+  };
+
+  const setCell = (input, text) => {
+    const v = text.replace(/[,\s]/g, '');
+    input.value = v === '-' ? '' : v;
+    const key = input.dataset.date + '|' + input.dataset.silo;
+    const e = edits[key] || {};
+    if (!edits[key]) BF_KEYS.forEach(([k, field]) => { e[k] = orig(key, field); });
+    e[input.dataset.k] = input.value;
+    if (BF_KEYS.every(([k, field]) => e[k] === orig(key, field))) delete edits[key];
+    else edits[key] = e;
+    input.classList.toggle('bf-dirty', dirty(key, input.dataset.k));
+  };
+
+  const draw = () => {
+    const warn = document.getElementById('bfWarn');
+    const dates = [];
+    for (let d = bf.from; d && d <= bf.to && d <= today && dates.length <= BF_MAX_DAYS; d = addDays(d, 1)) dates.push(d);
+    if (!dates.length || dates.length > BF_MAX_DAYS) {
+      warn.textContent = '';
+      gridEl.innerHTML = '<div class="empty-state">เลือกช่วงวันที่ให้ถูกต้อง (ไม่เกิน ' + BF_MAX_DAYS + ' วัน)</div>';
+      return;
+    }
+    const cols = list();
+    const early = cols.filter((c) => bf.from < c.silo.opening_date);
+    warn.textContent = early.length ? earlyText(early) : '';
+    const head = '<tr><th rowspan="2">วันที่</th>' + cols.map((c) => '<th colspan="4">' + esc(c.silo.name || c.silo.code) + '</th>').join('') + '</tr><tr>' +
+      cols.map(() => BF_KEYS.map((x) => '<th>' + x[2] + '</th>').join('') + '<th>คงเหลือ</th>').join('') + '</tr>';
+    const body = dates.map((date) => '<tr><td>' + date + '</td>' + cols.map((c) => {
+      const key = date + '|' + c.silo.code;
+      return BF_KEYS.map(([k, field, label]) => '<td><input type="text" inputmode="decimal" aria-label="' + esc(c.silo.code + ' ' + label + ' ' + date) + '" data-date="' + date + '" data-silo="' + esc(c.silo.code) + '" data-k="' + k + '"' +
+        ' class="' + (dirty(key, k) ? 'bf-dirty' : '') + '" value="' + esc(edits[key] ? edits[key][k] : orig(key, field)) + '"' + (date < c.silo.opening_date ? ' disabled' : '') + '></td>').join('') +
+        '<td data-bal="' + esc(c.silo.code) + '" data-date="' + date + '"></td>';
+    }).join('') + '</tr>').join('');
+    gridEl.innerHTML = '<div class="table-wrap bf-wrap"><table class="cm-table bf-table"><thead>' + head + '</thead><tbody>' + body + '</tbody></table></div>';
+    refresh();
+  };
+
+  gridEl.addEventListener('input', (e) => { setCell(e.target, e.target.value); refresh(); });
+  gridEl.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const tr = e.target.closest('tr').nextElementSibling;
+    const next = tr && tr.querySelector('input[data-silo="' + e.target.dataset.silo + '"][data-k="' + e.target.dataset.k + '"]');
+    if (next) next.focus();
+  });
+  gridEl.addEventListener('paste', (e) => {
+    const text = e.clipboardData.getData('text').replace(/\r/g, '').replace(/\n$/, '');
+    if (!/[\t\n]/.test(text)) return;
+    e.preventDefault();
+    const rows = Array.from(gridEl.querySelectorAll('tbody tr')).map((tr) => Array.from(tr.querySelectorAll('input')));
+    const r0 = rows.findIndex((r) => r.includes(e.target));
+    if (r0 < 0) return;
+    const c0 = rows[r0].indexOf(e.target);
+    text.split('\n').forEach((line, i) => {
+      line.split('\t').forEach((cell, j) => {
+        const input = rows[r0 + i] && rows[r0 + i][c0 + j];
+        if (input && !input.disabled) setCell(input, cell);
+      });
+    });
+    refresh();
+  });
+  document.getElementById('bfPlant').addEventListener('change', (e) => { bf.plant = e.target.value; draw(); });
+  document.getElementById('bfFrom').addEventListener('change', (e) => { bf.from = e.target.value; draw(); });
+  document.getElementById('bfTo').addEventListener('change', (e) => { bf.to = e.target.value; draw(); });
+  document.getElementById('bfSave').addEventListener('click', async () => {
+    const keys = Object.keys(edits).sort();
+    if (!keys.length) { toast('ยังไม่มีข้อมูลที่แก้ไข', 'error'); return; }
+    // ตรวจทุกรายการก่อน จะได้ไม่บันทึกค้างครึ่งเดียว
+    const bad = keys.find((key) => BF_KEYS.some(([k]) => { const v = edits[key][k]; return v !== '' && !(Number(v) >= 0); }));
+    if (bad) { toast('ค่าไม่ถูกต้อง (ต้องเป็นตัวเลขไม่ติดลบ): ' + bad.replace('|', ' '), 'error'); return; }
+    const btn = document.getElementById('bfSave');
+    btn.disabled = true;
+    let saved = 0;
+    try {
+      for (const key of keys) {
+        const [date, code] = key.split('|');
+        const e = edits[key];
+        const row = { received_kg: Number(e.rec) || 0, used_kg: Number(e.use) || 0, counted_kg: e.cnt === '' ? null : Number(e.cnt) };
+        await api.saveCementDay({ p_txn_date: date, p_silo_code: code, p_received_kg: row.received_kg, p_used_kg: row.used_kg,
+          p_counted_kg: row.counted_kg, p_note: (byKey[key] || {}).note || '' });
+        delete edits[key];
+        saved++;
+      }
+      toast('บันทึกแล้ว ' + saved + ' รายการ', 'success');
+      done();
+    } catch (err) {
+      toast('บันทึกได้ ' + saved + '/' + keys.length + ' รายการ: ' + (err.message || String(err)), 'error');
+      btn.disabled = false;
+      refresh();
+    }
+  });
+  draw();
 }
 
 function monthCols(calcs, month) {

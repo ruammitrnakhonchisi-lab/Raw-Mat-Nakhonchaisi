@@ -265,6 +265,13 @@ tr.subtotal-row td{background:#f7f9fc;font-weight:700;border-top:2px solid var(-
 .cm-table th[colspan]{text-align:center;border-left:1px solid var(--border);}
 .text-danger{color:var(--danger);font-weight:700;}
 .text-warn{color:#a8790c;font-weight:700;}
+.card summary{cursor:pointer;font-weight:700;font-size:15px;}
+details.card[open] summary{margin-bottom:12px;}
+.bf-wrap{max-height:480px;overflow:auto;}
+.bf-table td{padding:3px 6px;white-space:nowrap;}
+.bf-table input{width:82px;padding:6px;border:1px solid var(--border);border-radius:6px;font:inherit;text-align:right;}
+.bf-table input:disabled{background:#eef0f4;}
+.bf-table input.bf-dirty{background:#fff6d6;border-color:var(--warning);}
 .legend{display:flex;gap:14px;font-size:12px;margin-bottom:4px;}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;}
 @media (max-width:640px){
